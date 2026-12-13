@@ -79,7 +79,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/toolchains/clang"
           CLANG_VER="${{ inputs.clang_version }}"
           if [ "$CLANG_VER" = "r450784e" ]; then
-            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784e.tar.gz"
+            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2022/clang-r450784e.tar.gz"
           else
             CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG_VER}.tar.gz"
           fi
