@@ -102,17 +102,17 @@ jobs:
           git clone --depth=1 --no-recurse-submodules \
             -b "${{ inputs.kernel_branch }}" \
             "https://github.com/${{ inputs.kernel_repo }}.git" \
-            "$GITHUB_WORKSPACE/kernel"
+            "$GITHUB_WORKSPACE/src_kernel"
 
           # 验证日版 poplar_kddi defconfig 存在，防止误编译国际版
-          if [ ! -f "$GITHUB_WORKSPACE/kernel/arch/arm64/configs/${DEFCONFIG}" ]; then
+          if [ ! -f "$GITHUB_WORKSPACE/src_kernel/arch/arm64/configs/${DEFCONFIG}" ]; then
             echo "::error::Missing required defconfig: arch/arm64/configs/${DEFCONFIG}"
-            ls -la "$GITHUB_WORKSPACE/kernel/arch/arm64/configs/" | grep -i poplar || true
+            ls -la "$GITHUB_WORKSPACE/src_kernel/arch/arm64/configs/" | grep -i poplar || true
             exit 1
           fi
 
       - name: Integrate BakaSU (Manual Hook for Linux 4.4 Non-GKI)
-        working-directory: ${{ github.workspace }}/kernel
+        working-directory: ${{ github.workspace }}/src_kernel
         run: |
           # 若源码树残留旧版 KernelSU-Next 目录或引用，先清理避免符号冲突
           rm -rf KernelSU KernelSU-Next drivers/kernelsu
@@ -121,11 +121,11 @@ jobs:
             | bash -s "${{ inputs.bakasu_ref }}"
 
           # 使用 Python 脚本精准注入 BakaSU 4.4 必需的 4 处 Manual Hook
-          python3 "$GITHUB_WORKSPACE/scripts/apply_bakasu_hooks_4.4.py" "$GITHUB_WORKSPACE/kernel"
+          python3 "$GITHUB_WORKSPACE/scripts/apply_bakasu_hooks_4.4.py" "$GITHUB_WORKSPACE/src_kernel"
 
       - name: Integrate SUSFS 4.4 Backport (Optional)
         if: ${{ inputs.enable_susfs }}
-        working-directory: ${{ github.workspace }}/kernel
+        working-directory: ${{ github.workspace }}/src_kernel
         run: |
           SUSFS_SRC="$GITHUB_WORKSPACE/patches/susfs"
           if [ -n "${{ inputs.susfs_repo }}" ]; then
@@ -152,7 +152,7 @@ jobs:
           done
 
       - name: Configure poplar_kddi defconfig (BakaSU + SUSFS + Wi-Fi + Clang 4.4)
-        working-directory: ${{ github.workspace }}/kernel
+        working-directory: ${{ github.workspace }}/src_kernel
         run: |
           CFG="arch/arm64/configs/${DEFCONFIG}"
 
@@ -205,7 +205,7 @@ jobs:
           fi
 
       - name: Build kernel & modules
-        working-directory: ${{ github.workspace }}/kernel
+        working-directory: ${{ github.workspace }}/src_kernel
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchains/clang/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$GITHUB_WORKSPACE/toolchains/gcc32/bin:$PATH"
           export KBUILD_BUILD_USER="poplar-kddi"
@@ -252,7 +252,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/AnyKernel3"
           rm -rf .git .github README.md
 
-          cp "$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/Image.gz-dtb" ./Image.gz-dtb
+          cp "$GITHUB_WORKSPACE/src_kernel/out/arch/arm64/boot/Image.gz-dtb" ./Image.gz-dtb
 
           # 检测是否生成了内核模块（如 wlan.ko），有则打包并启用 do.modules=1
           DO_MODULES=0
