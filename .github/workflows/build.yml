@@ -1,0 +1,314 @@
+name: Build Sony XZ1 (SOV36 / poplar_kddi) Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "内核源码仓库（owner/repo）"
+        required: true
+        default: "justinlin099/android_kernel_sony_msm8998"
+        type: choice
+        options:
+          - justinlin099/android_kernel_sony_msm8998
+          - MizProject/MizKernel_android_kernel_sony_msm8998
+          - whatawurst/android_kernel_sony_msm8998
+      kernel_branch:
+        description: "内核分支（A15 选 lineage-22.2/22.1，A14 选 lineage-21）"
+        required: true
+        default: "lineage-22.2"
+        type: string
+      clang_version:
+        description: "AOSP Clang 版本（4.4 强烈推荐 r450784e）"
+        required: true
+        default: "r450784e"
+        type: choice
+        options:
+          - r450784e
+          - r547379
+      bakasu_ref:
+        description: "BakaSU 分支或提交哈希"
+        required: true
+        default: "main"
+        type: string
+      enable_susfs:
+        description: "是否集成 SUSFS 4.4 移植补丁（需在 patches/susfs/ 提供 4.4 移植包或填写下方仓库）"
+        required: true
+        default: false
+        type: boolean
+      susfs_repo:
+        description: "可选：外部 SUSFS 4.4 移植仓库 URL（留空则仅使用本地 patches/susfs/）"
+        required: false
+        default: ""
+        type: string
+      susfs_branch:
+        description: "可选：外部 SUSFS 仓库分支"
+        required: false
+        default: "kernel-4.4"
+        type: string
+      localversion:
+        description: "自定义 LOCALVERSION（留空沿用 defconfig，用于对齐 ROM vermagic）"
+        required: false
+        default: ""
+        type: string
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  # 严格锁定日版 AU SOV36 (poplar_kddi) 配置，禁止混用国际版 poplar
+  DEFCONFIG: lineage-msm8998-yoshino-poplar_kddi_defconfig
+  DEVICE_CODENAME: poplar_kddi
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git \
+            kmod libelf-dev libncurses5-dev libssl-dev \
+            python3 python2 xz-utils zip unzip zstd device-tree-compiler
+
+      - name: Setup AOSP Clang + GCC 4.9 toolchains
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/toolchains/clang"
+          CLANG_VER="${{ inputs.clang_version }}"
+          if [ "$CLANG_VER" = "r450784e" ]; then
+            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784e.tar.gz"
+          else
+            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG_VER}.tar.gz"
+          fi
+          echo "Downloading Clang ${CLANG_VER} from ${CLANG_URL}"
+          curl -fSL "$CLANG_URL" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C "$GITHUB_WORKSPACE/toolchains/clang"
+          rm -f clang.tar.gz
+
+          git clone --depth=1 \
+            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git \
+            "$GITHUB_WORKSPACE/toolchains/gcc64"
+          git clone --depth=1 \
+            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git \
+            "$GITHUB_WORKSPACE/toolchains/gcc32"
+
+          "$GITHUB_WORKSPACE/toolchains/clang/bin/clang" --version | head -n 2
+
+      - name: Clone kernel source (no broken SSH submodules)
+        run: |
+          git clone --depth=1 --no-recurse-submodules \
+            -b "${{ inputs.kernel_branch }}" \
+            "https://github.com/${{ inputs.kernel_repo }}.git" \
+            "$GITHUB_WORKSPACE/kernel"
+
+          # 验证日版 poplar_kddi defconfig 存在，防止误编译国际版
+          if [ ! -f "$GITHUB_WORKSPACE/kernel/arch/arm64/configs/${DEFCONFIG}" ]; then
+            echo "::error::Missing required defconfig: arch/arm64/configs/${DEFCONFIG}"
+            ls -la "$GITHUB_WORKSPACE/kernel/arch/arm64/configs/" | grep -i poplar || true
+            exit 1
+          fi
+
+      - name: Integrate BakaSU (Manual Hook for Linux 4.4 Non-GKI)
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          # 若源码树残留旧版 KernelSU-Next 目录或引用，先清理避免符号冲突
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu
+
+          curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${{ inputs.bakasu_ref }}/kernel/setup.sh" \
+            | bash -s "${{ inputs.bakasu_ref }}"
+
+          # 使用 Python 脚本精准注入 BakaSU 4.4 必需的 4 处 Manual Hook
+          python3 "$GITHUB_WORKSPACE/scripts/apply_bakasu_hooks_4.4.py" "$GITHUB_WORKSPACE/kernel"
+
+      - name: Integrate SUSFS 4.4 Backport (Optional)
+        if: ${{ inputs.enable_susfs }}
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          SUSFS_SRC="$GITHUB_WORKSPACE/patches/susfs"
+          if [ -n "${{ inputs.susfs_repo }}" ]; then
+            git clone --depth=1 -b "${{ inputs.susfs_branch }}" "${{ inputs.susfs_repo }}" "$GITHUB_WORKSPACE/susfs_ext"
+            if [ -d "$GITHUB_WORKSPACE/susfs_ext/kernel_patches" ]; then
+              SUSFS_SRC="$GITHUB_WORKSPACE/susfs_ext/kernel_patches"
+            else
+              SUSFS_SRC="$GITHUB_WORKSPACE/susfs_ext"
+            fi
+          fi
+
+          if [ ! -d "$SUSFS_SRC" ] || [ -z "$(ls -A "$SUSFS_SRC" 2>/dev/null)" ]; then
+            echo "::error::enable_susfs=true 但未找到 4.4 SUSFS 移植文件。请将适配 BakaSU 的 4.4 SUSFS 补丁放入 patches/susfs/ 或填写 susfs_repo。"
+            exit 1
+          fi
+
+          [ -d "$SUSFS_SRC/fs" ] && cp -rv "$SUSFS_SRC/fs/"* ./fs/
+          [ -d "$SUSFS_SRC/include/linux" ] && cp -rv "$SUSFS_SRC/include/linux/"* ./include/linux/
+
+          for p in "$SUSFS_SRC"/*.patch; do
+            [ -f "$p" ] || continue
+            echo "Applying SUSFS patch: $p"
+            patch -p1 --fuzz=3 --forward < "$p"
+          done
+
+      - name: Configure poplar_kddi defconfig (BakaSU + SUSFS + Wi-Fi + Clang 4.4)
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          CFG="arch/arm64/configs/${DEFCONFIG}"
+
+          # 1. 核验高通 Wi-Fi 驱动配置（LineageOS yoshino 默认内建 CONFIG_QCA_CLD_WLAN=y）
+          if ! grep -qE '^CONFIG_QCA_CLD_WLAN=(y|m)' "$CFG"; then
+            echo "CONFIG_WLAN=y" >> "$CFG"
+            echo "CONFIG_QCA_CLD_WLAN=y" >> "$CFG"
+          fi
+
+          # 2. BakaSU Manual Hook 与 Non-GKI 4.4 必需项（禁用 Kprobes）
+          cat << 'EOF' >> "$CFG"
+
+          # --- BakaSU (Linux 4.4 Non-GKI Manual Hook) ---
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+          # CONFIG_KSU_KPROBES_HOOK is not set
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_OVERLAY_FS=y
+
+          # --- Clang 4.4 & Module Stability ---
+          # CONFIG_CC_WERROR is not set
+          # CONFIG_LOCALVERSION_AUTO is not set
+          EOF
+
+          # 3. 可选 SUSFS Kconfig
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            cat << 'EOF' >> "$CFG"
+          # --- SUSFS ---
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          EOF
+          fi
+
+          # 4. 可选自定义 LOCALVERSION（对齐目标 ROM 的 uname -r / vermagic）
+          if [ -n "${{ inputs.localversion }}" ]; then
+            sed -i '/^CONFIG_LOCALVERSION=/d' "$CFG"
+            echo "CONFIG_LOCALVERSION=\"${{ inputs.localversion }}\"" >> "$CFG"
+          fi
+
+      - name: Build kernel & modules
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/toolchains/clang/bin:$GITHUB_WORKSPACE/toolchains/gcc64/bin:$GITHUB_WORKSPACE/toolchains/gcc32/bin:$PATH"
+          export KBUILD_BUILD_USER="poplar-kddi"
+          export KBUILD_BUILD_HOST="github-actions"
+
+          # 4.4 内核使用 Clang + GCC 4.9 binutils，并抑制新版 Clang Werror 报错
+          COMMON_FLAGS=(
+            O=out
+            ARCH=arm64
+            SUBARCH=arm64
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-android-
+            CROSS_COMPILE_ARM32=arm-linux-androideabi-
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            KCFLAGS="-Wno-error -Wno-unused-function -Wno-misleading-indentation -Wno-strict-prototypes -Wno-incompatible-pointer-types"
+            KCPPFLAGS="-Wno-error"
+          )
+
+          make -j"$(nproc)" "${COMMON_FLAGS[@]}" "$DEFCONFIG"
+
+          # 强制检查关键符号是否生效，防止静默失效
+          grep -q '^CONFIG_KSU=y' out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          grep -q '^CONFIG_KALLSYMS_ALL=y' out/.config
+
+          make -j"$(nproc)" "${COMMON_FLAGS[@]}" Image.gz-dtb
+
+          # 若配置中存在模块（例如 wlan.ko 被设为 =m），则一并编译安装
+          if grep -q '^CONFIG_MODULES=y' out/.config; then
+            make -j"$(nproc)" "${COMMON_FLAGS[@]}" modules
+            make -j"$(nproc)" "${COMMON_FLAGS[@]}" INSTALL_MOD_PATH="$GITHUB_WORKSPACE/mod_out" INSTALL_MOD_STRIP=1 modules_install
+          fi
+
+          ls -lh out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Package AnyKernel3 flashable zip (poplar_kddi A-only)
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+          rm -rf .git .github README.md
+
+          cp "$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/Image.gz-dtb" ./Image.gz-dtb
+
+          # 检测是否生成了内核模块（如 wlan.ko），有则打包并启用 do.modules=1
+          DO_MODULES=0
+          if [ -d "$GITHUB_WORKSPACE/mod_out" ]; then
+            KO_LIST=$(find "$GITHUB_WORKSPACE/mod_out" -type f -name '*.ko')
+            if [ -n "$KO_LIST" ]; then
+              mkdir -p modules/vendor/lib/modules
+              while IFS= read -r ko; do
+                cp "$ko" modules/vendor/lib/modules/
+              done <<< "$KO_LIST"
+              DO_MODULES=1
+              echo "Packed kernel modules:"
+              ls -lh modules/vendor/lib/modules/
+            fi
+          fi
+
+          # 严格生成适配日版 AU SOV36 (poplar_kddi, A-only) 的 anykernel.sh
+          cat << EOF > anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=Xperia XZ1 SOV36 (poplar_kddi) BakaSU Kernel
+          do.devicecheck=1
+          do.modules=${DO_MODULES}
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=poplar_kddi
+          device.name2=SOV36
+          device.name3=G8341
+          supported.versions=14 - 15
+          supported.patchlevels=
+          '; }
+
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+          chmod 755 anykernel.sh
+
+          BUILD_DATE="$(date +%Y%m%d-%H%M)"
+          SUS_TAG=$([ "${{ inputs.enable_susfs }}" = "true" ] && echo "SUSFS" || echo "NoSUSFS")
+          ZIP_NAME="XZ1-SOV36-poplar_kddi-${{ inputs.kernel_branch }}-BakaSU-${SUS_TAG}-${BUILD_DATE}.zip"
+          zip -r9 "$GITHUB_WORKSPACE/${ZIP_NAME}" . -x '*.git*' 'README.md' '*placeholder'
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload AnyKernel3 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ github.workspace }}/${{ env.ZIP_NAME }}
+          retention-days: 14
